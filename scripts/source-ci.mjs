@@ -1,22 +1,14 @@
 import { appendFileSync } from "node:fs";
+import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { api } from "./source-api.mjs";
+import { productionReady } from "./production-ready.mjs";
 
 export const sourceRepository = "DearVinking/Astrionyx";
 export const executionRepository = "DearVinking/Infra";
-const sonarProject = "DearVinking_Astrionyx";
 const shaPattern = /^[0-9a-f]{40}$/;
 const runURLPattern =
   /^https:\/\/github\.com\/DearVinking\/Infra\/actions\/runs\/([1-9]\d*)\/attempts\/([1-9]\d*)$/;
-
-export function assertPrivateSonarProject(value) {
-  if (
-    value?.component?.key !== sonarProject ||
-    value.component.visibility !== "private"
-  ) {
-    throw new Error("Sonar project must be private.");
-  }
-}
 
 export function assertCIResults(value) {
   for (const name of [
@@ -122,12 +114,9 @@ export function requirePassedSource(sha) {
   }
 }
 
-function requirePlannedDelivery(sha, context, checkpoint) {
-  for (const [revision, stage] of [
-    [sha, "delivery/infra"],
-    [checkpoint, context],
-  ]) {
-    const registration = latestSourceStatus(revision, stage);
+function requirePlannedRelease(sha) {
+  for (const stage of ["delivery/infra", "release/infra"]) {
+    const registration = latestSourceStatus(sha, stage);
     if (
       registration?.state !== "pending" ||
       registration.target_url !== runURL()
@@ -160,6 +149,12 @@ async function main(command) {
     if (!shaPattern.test(sha)) throw new Error("Invalid source SHA.");
     status(sha, "pending");
     appendFileSync(process.env.GITHUB_OUTPUT, `sha=${sha}\n`);
+  } else if (command === "wait-production") {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (productionReady(process.env.MAIN_SHA, sourceRepository)) return;
+      if (attempt < 29) await setTimeout(30_000);
+    }
+    throw new Error("Production backend is not ready.");
   } else if (command === "release-source") {
     const tag = process.env.RELEASE_TAG;
     if (
@@ -181,19 +176,10 @@ async function main(command) {
       throw new Error("Invalid release reference.");
     }
     requirePassedSource(sha);
-    requirePlannedDelivery(sha, "release/infra", sha);
-    appendFileSync(process.env.GITHUB_OUTPUT, `sha=${sha}\n`);
-  } else if (command === "deploy-source") {
-    if (
-      process.env.GITHUB_REF !== "refs/heads/main" ||
-      !process.env.GITHUB_OUTPUT
-    ) {
-      throw new Error("Invalid deployment context.");
+    requirePlannedRelease(sha);
+    if (!productionReady(process.env.MAIN_SHA, sourceRepository)) {
+      throw new Error("The release backend must be ready in production.");
     }
-    assertPrivateSource();
-    const sha = process.env.SOURCE_SHA;
-    requirePassedSource(sha);
-    requirePlannedDelivery(sha, "deploy/infra", process.env.DEPLOY_SHA);
     appendFileSync(process.env.GITHUB_OUTPUT, `sha=${sha}\n`);
   } else if (command === "finish") {
     if (!["success", "failure"].includes(process.env.CI_RESULT)) {
@@ -207,18 +193,6 @@ async function main(command) {
   } else if (command === "gate") {
     status(process.env.SOURCE_SHA, "pending");
     assertCIResults(JSON.parse(process.env.CHECK_RESULTS ?? ""));
-  } else if (command === "sonar-private") {
-    if (!process.env.SONAR_TOKEN) throw new Error("Missing Sonar token.");
-    const response = await fetch(
-      `https://sonarcloud.io/api/components/show?component=${sonarProject}`,
-      {
-        headers: { Authorization: `Bearer ${process.env.SONAR_TOKEN}` },
-        redirect: "error",
-        signal: AbortSignal.timeout(30000),
-      },
-    );
-    if (!response.ok) throw new Error("Sonar privacy check failed.");
-    assertPrivateSonarProject(await response.json());
   } else {
     throw new Error("Invalid command.");
   }

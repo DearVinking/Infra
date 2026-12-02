@@ -9,7 +9,7 @@ if [[ -n "${REPORT_PATHS:-}" ]]; then
   read -r -a requested <<< "$REPORT_PATHS"
   for path in "${requested[@]}"; do
     case "$path" in
-      coverage/lcov.info|coverage/macos|coverage/go-tests|apps/api/coverage.out|apps/api/coverage-shared.out|apps/api/coverage-desktop.out) ;;
+      coverage/lcov.info|coverage/macos|coverage/go-tests|apps/api/coverage-desktop.out) ;;
       *) exit 1 ;;
     esac
     if [[ -e "$GITHUB_WORKSPACE/src/$path" ]]; then

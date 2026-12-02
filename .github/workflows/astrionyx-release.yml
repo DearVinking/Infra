@@ -1,12 +1,11 @@
-name: Astrionyx 发布和部署
+name: Astrionyx 应用发布
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 总是检查 main 后端部署；填写版本 tag 时在同一次检查后发布应用
-        required: false
-        default: ""
+        description: 已推送的应用版本标签（主.次.修订）
+        required: true
         type: string
       retry:
         description: 人工恢复已失败或待处理阶段；自动事件转发关闭
@@ -29,20 +28,18 @@ env:
 
 jobs:
   prepare:
-    name: 判断发布和部署条件
+    name: 判断应用发布条件
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: astrionyx
     outputs:
       run: ${{ steps.plan.outputs.run }}
+      main_sha: ${{ steps.snapshot.outputs.sha }}
       sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
-      release: ${{ steps.plan.outputs.release }}
-      deploy: ${{ steps.plan.outputs.deploy }}
-      deploy_sha: ${{ steps.plan.outputs.deploy_sha }}
     env:
-      RELEASE_TAG: ${{ inputs.tag || '' }}
+      RELEASE_TAG: ${{ inputs.tag }}
       REPORT_NAME: delivery_prepare
       REPORT_PATHS: ""
     steps:
@@ -58,6 +55,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           package-manager-cache: false
+
+      - name: 校验生产部署判定
+        run: node --test scripts/production-ready.test.mjs
 
       - name: 检查交付配置
         env:
@@ -80,7 +80,7 @@ jobs:
         run: |
           "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 0
 
-      - name: 确定发布或部署阶段
+      - name: 确认应用发布版本
         id: plan
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
@@ -126,7 +126,6 @@ jobs:
     env:
       REPORT_NAME: web_tests
       REPORT_PATHS: coverage/lcov.info
-      ASTRIONYX_INFRA_ROOT: ${{ github.workspace }}
     steps:
       - *checkout-infra
       - &checkout-source
@@ -191,7 +190,7 @@ jobs:
           retention-days: 7
 
   go_tests:
-    name: Go test coverage (${{ matrix.group }})
+    name: Desktop Go test coverage (${{ matrix.group }})
     if: needs.prepare.outputs.run == 'true'
     needs: prepare
     runs-on: ubuntu-latest
@@ -204,60 +203,27 @@ jobs:
         group: [large_import, remaining]
     env:
       REPORT_NAME: go_tests-${{ matrix.group }}
-      REPORT_PATHS: ${{ matrix.group == 'remaining' && 'apps/api/coverage.out apps/api/coverage-shared.out coverage/go-tests' || 'coverage/go-tests' }}
+      REPORT_PATHS: coverage/go-tests
       SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
       GO_TEST_GROUP: ${{ matrix.group }}
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - *checkout-infra
       - *checkout-source
       - *setup-node
       - *setup-go
-      - name: 生成 API 覆盖率
-        if: matrix.group == 'remaining'
-        env:
-          AST_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
-        run: |
-          "$QUIET" api-coverage go -C apps/api test -json -coverpkg=./... -coverprofile=coverage.out -covermode=atomic ./...
-      - name: 检查共享规则和官方抓取
-        if: matrix.group == 'remaining'
-        run: |
-          set -euo pipefail
-          "$QUIET" shared-core go -C packages/gacha-core test -json -race -count=1 -coverprofile="$GITHUB_WORKSPACE/src/apps/api/coverage-shared.out" ./...
-          "$QUIET" shared-fetch go -C packages/gacha-fetch test -json -race -count=1 ./...
       - name: 检查 SQLite 与桌面核心
         run: |
           "$QUIET" desktop-core node "$GITHUB_WORKSPACE/scripts/go-test-groups.mjs" run "$GO_TEST_GROUP"
-      - name: 验证跨平台编译边界
+      - name: 验证桌面跨平台编译
         if: matrix.group == 'remaining'
         run: |
           set -euo pipefail
           for arch in amd64 arm64; do
-            "$QUIET" "api-$arch" env CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go -C apps/api build -o "$RUNNER_TEMP/api-$arch" ./cmd/server
             "$QUIET" "desktop-$arch" env CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go -C apps/desktop/core test -c -o "$RUNNER_TEMP/desktop-$arch.test.exe"
           done
-      - name: 检查 PostgreSQL 所有权修复
+      - name: 检查桌面统计规则
         if: matrix.group == 'remaining'
-        env:
-          PGHOST: 127.0.0.1
-          PGPORT: 5432
-          PGUSER: postgres
-          PGPASSWORD: postgres
-        run: |
-          "$QUIET" ownership sh script/test-db-ownership.sh
+        run: '"$QUIET" desktop-analytics go -C packages/gacha-core test -race -count=1 ./analytics/...'
       - *seal-reports
       - *upload-reports
 
@@ -282,7 +248,9 @@ jobs:
       - *setup-node
       - *setup-go
       - *install-node
-      - name: 检查 Go 代码和依赖漏洞
+      - name: 检查桌面 Go 代码和依赖漏洞
+        env:
+          AST_GO_QUALITY_SCOPE: desktop
         run: '"$QUIET" lint-go pnpm lint:go'
       - name: 构建并校验 macOS 宿主
         run: |
@@ -292,7 +260,7 @@ jobs:
           "$QUIET" swift-lint pnpm lint:macos
       - name: 生成 macOS 覆盖率
         env:
-          AST_TEST_RELEASE_TIMEOUT: ${{ needs.prepare.outputs.release }}
+          AST_TEST_RELEASE_TIMEOUT: "true"
         run: |
           "$QUIET" swift-coverage pnpm test:macos:coverage
       - name: 检查未使用的 Swift 声明
@@ -384,7 +352,7 @@ jobs:
       - *upload-reports
 
   ci:
-    name: 汇总完整 CI
+    name: 汇总应用 CI
     outputs:
       sha: ${{ needs.prepare.outputs.sha }}
     if: ${{ always() && needs.prepare.outputs.run == 'true' }}
@@ -404,7 +372,7 @@ jobs:
     defaults: *source-run
     env:
       REPORT_NAME: build
-      REPORT_PATHS: apps/api/coverage.out apps/api/coverage-shared.out apps/api/coverage-desktop.out coverage/go-tests
+      REPORT_PATHS: apps/api/coverage-desktop.out coverage/go-tests
     steps:
       - *checkout-infra
       - *setup-node
@@ -441,88 +409,14 @@ jobs:
             node scripts/ci-artifacts.mjs open "$RUNNER_TEMP/ci-macos-go-download/desktop_macos_go.enc" "$RUNNER_TEMP/go-macos-reports/reports.tar.gz"
             tar -xzf "$RUNNER_TEMP/go-macos-reports/reports.tar.gz" -C "$RUNNER_TEMP/go-macos-reports" coverage/go-tests
             env GITHUB_WORKSPACE="$RUNNER_TEMP/go-macos-merge" node scripts/go-test-groups.mjs merge "$RUNNER_TEMP/go-macos-reports/coverage/go-tests"
-            mkdir -p src/apps/api
-            tar -xzf "$RUNNER_TEMP/go-reports/remaining.tar.gz" -C src apps/api/coverage.out apps/api/coverage-shared.out
             node scripts/go-test-groups.mjs merge "$RUNNER_TEMP/go-reports/coverage/go-tests"
           '
-      # SonarCloud 检查暂时停用。
-      # - name: 检出固定提交及历史
-      #   id: tools
-      #   working-directory: ${{ github.workspace }}
-      #   env:
-      #     CI_TOKEN: ${{ secrets.CI_TOKEN }}
-      #     SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
-      #   run: |
-      #     "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 0
-      #     "$QUIET" tool-versions node scripts/source-tools.mjs
-      # - *setup-pnpm
-      # - *setup-node
-      # - *install-node
-      # - name: 生成 Next.js 路由类型
-      #   run: |
-      #     "$QUIET" route-types pnpm --dir apps/web exec next typegen
-      # - name: 下载检查报告
-      #   uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      #   with:
-      #     pattern: ci-*
-      #     path: ${{ runner.temp }}/ci-download
-      #     merge-multiple: true
-      # - name: 恢复分析报告
-      #   working-directory: ${{ github.workspace }}
-      #   env:
-      #     ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
-      #     SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
-      #   run: |
-      #     "$QUIET" restore-reports bash -euo pipefail -c '
-      #       for name in web_tests desktop_macos; do
-      #         node scripts/ci-artifacts.mjs open "$RUNNER_TEMP/ci-download/$name.enc" "$RUNNER_TEMP/$name.tar.gz"
-      #       done
-      #       tar -xzf "$RUNNER_TEMP/web_tests.tar.gz" -C src coverage/lcov.info
-      #       tar -xzf "$RUNNER_TEMP/go-reports/remaining.tar.gz" -C src apps/api/coverage.out apps/api/coverage-shared.out
-      #       node scripts/go-test-groups.mjs merge "$RUNNER_TEMP/go-reports/coverage/go-tests"
-      #       tar -xzf "$RUNNER_TEMP/desktop_macos.tar.gz" -C src coverage/macos/coverage.xml coverage/macos/swiftlint.json
-      #     '
-      # - name: 校验 Sonar 项目配置
-      #   working-directory: ${{ github.workspace }}
-      #   env:
-      #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-      #   run: |
-      #     "$QUIET" sonar-config node scripts/source-ci.mjs sonar-private
-      # - name: 检出固定的官方 Sonar 工具
-      #   uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      #   with:
-      #     repository: SonarSource/sonarqube-scan-action
-      #     ref: d209202bc7d53ff1cc128f7f907dac145c9d6ae9
-      #     path: sonar-scanner-action
-      #     persist-credentials: false
-      # - name: 分析项目并等待质量门
-      #   env:
-      #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-      #     SONAR_HOST_URL: https://sonarcloud.io
-      #     INPUT_PROJECTBASEDIR: "."
-      #     INPUT_SCANNERVERSION: "8.1.0.6389"
-      #     INPUT_SCANNERBINARIESURL: https://binaries.sonarsource.com/Distribution/sonar-scanner-cli
-      #     INPUT_SKIPSIGNATUREVERIFICATION: "false"
-      #     INPUT_SCANNERBINARIESAUTHHEADER: ""
-      #     # 组织只开放主分支门禁，分析对象由固定源 SHA 绑定。
-      #     INPUT_ARGS: >-
-      #       -Dsonar.host.url=https://sonarcloud.io
-      #       -Dsonar.projectKey=DearVinking_Astrionyx
-      #       -Dsonar.organization=dearvinking
-      #       -Dsonar.scm.revision=${{ needs.prepare.outputs.sha }}
-      #       -Dsonar.branch.name=main
-      #       -Dsonar.qualitygate.wait=true
-      #   run: |
-      #     umask 077
-      #     mkdir -p "$RUNNER_TEMP/private-logs"
-      #     touch "$RUNNER_TEMP/private-logs"/sonar-{summary.md,output,env,state,path}
-      #     "$QUIET" sonar-scan env \
-      #       GITHUB_STEP_SUMMARY="$RUNNER_TEMP/private-logs/sonar-summary.md" \
-      #       GITHUB_OUTPUT="$RUNNER_TEMP/private-logs/sonar-output" \
-      #       GITHUB_ENV="$RUNNER_TEMP/private-logs/sonar-env" \
-      #       GITHUB_STATE="$RUNNER_TEMP/private-logs/sonar-state" \
-      #       GITHUB_PATH="$RUNNER_TEMP/private-logs/sonar-path" \
-      #       node "$GITHUB_WORKSPACE/sonar-scanner-action/dist/index.js"
+      - name: 等待源码仓库的生产后端就绪
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          MAIN_SHA: ${{ needs.prepare.outputs.main_sha }}
+        run: node scripts/source-ci.mjs wait-production
       - *seal-reports
       - *upload-reports
       - name: 回写原提交的检查结果
@@ -534,152 +428,10 @@ jobs:
           CI_RESULT: ${{ job.status == 'success' && 'success' || 'failure' }}
         run: node scripts/source-ci.mjs finish
 
-  deploy:
-    name: 构建并部署后端
-    if: needs.prepare.outputs.deploy == 'true'
-    needs: [prepare, ci]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: astrionyx
-    env:
-      SOURCE_ENVIRONMENT: production
-      REPORT_NAME: backend_deploy
-      REPORT_PATHS: ""
-    steps:
-      - *checkout-infra
-      - *setup-node
-
-      - name: 检查部署配置
-        env:
-          CI_TOKEN: ${{ secrets.CI_TOKEN }}
-          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
-          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
-          ACR_REPO: ${{ secrets.ACR_REPO }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          HOST: ${{ secrets.HOST }}
-          USER: ${{ secrets.USER }}
-          KEY: ${{ secrets.KEY }}
-          PORT: ${{ secrets.PORT }}
-          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
-        run: |
-          missing=()
-          for name in CI_TOKEN ACR_REGISTRY ACR_NAMESPACE ACR_REPO ACR_USERNAME ACR_PASSWORD HOST USER KEY PORT ENCRYPTION_PASSPHRASE; do
-            [[ -n "${!name:-}" ]] || missing+=("$name")
-          done
-          if [[ ${#missing[@]} -gt 0 ]]; then
-            echo "::error::缺少配置（environment astrionyx）: ${missing[*]}"
-            exit 1
-          fi
-
-      - name: 绑定已验证的固定部署提交
-        id: source
-        env:
-          GH_TOKEN: ${{ secrets.CI_TOKEN }}
-          SOURCE_SHA: ${{ needs.ci.outputs.sha }}
-          DEPLOY_SHA: ${{ needs.prepare.outputs.deploy_sha }}
-        run: node scripts/source-ci.mjs deploy-source
-
-      - name: 登记源仓库部署
-        id: deployment
-        env:
-          GH_TOKEN: ${{ secrets.CI_TOKEN }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
-        run: |
-          set -euo pipefail
-          id="$(scripts/deployment.sh create "$SOURCE_REPOSITORY" "$SOURCE_ENVIRONMENT" "$SOURCE_SHA")"
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-          echo "登记部署（deployment #$id）"
-
-      - name: 检出固定提交
-        env:
-          CI_TOKEN: ${{ secrets.CI_TOKEN }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
-        run: |
-          "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 1
-
-      - name: 部署回归测试
-        env:
-          ASTRIONYX_INFRA_ROOT: ${{ github.workspace }}
-        run: |
-          "$QUIET" deploy-test node --test src/script/deploy-readiness.test.mjs
-
-      - name: 设置 Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-
-      - name: 登录阿里云容器镜像服务
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ${{ secrets.ACR_REGISTRY }}
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: 构建并推送 Docker 镜像
-        env:
-          IMAGE: ${{ secrets.ACR_REGISTRY }}/${{ secrets.ACR_NAMESPACE }}/${{ secrets.ACR_REPO }}
-          TAG: sha-${{ steps.source.outputs.sha }}
-        run: |
-          scripts/quiet.sh docker-build docker buildx build \
-            --file src/apps/api/Dockerfile \
-            --push \
-            --tag "$IMAGE:$TAG" \
-            --tag "$IMAGE:latest" \
-            --cache-from "type=registry,ref=$IMAGE:latest" \
-            --cache-to type=inline \
-            --provenance=false \
-            --sbom=false \
-            --progress=plain \
-            src
-
-      - name: SSH 部署后端
-        env:
-          SSH_HOST: ${{ secrets.HOST }}
-          SSH_PORT: ${{ secrets.PORT }}
-          SSH_USER: ${{ secrets.USER }}
-          SSH_KEY: ${{ secrets.KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-          SSH_TIMEOUT: "600"
-          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          API_IMAGE: ${{ secrets.ACR_REGISTRY }}/${{ secrets.ACR_NAMESPACE }}/${{ secrets.ACR_REPO }}:sha-${{ steps.source.outputs.sha }}
-        run: >-
-          scripts/quiet.sh ssh-deploy scripts/ssh-deploy.sh scripts/remote/astrionyx.sh
-          ACR_REGISTRY ACR_USERNAME ACR_PASSWORD API_IMAGE
-
-      - name: 更新部署状态
-        if: always() && steps.deployment.outputs.id != ''
-        env:
-          GH_TOKEN: ${{ secrets.CI_TOKEN }}
-          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
-          STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
-        run: scripts/deployment.sh status "$SOURCE_REPOSITORY" "$DEPLOYMENT_ID" "$STATE"
-
-      - name: 整理构建与部署诊断
-        if: always()
-        env:
-          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
-          CI_JOB_RESULT: ${{ job.status }}
-        run: |
-          "$QUIET" prepare-reports bash scripts/ci-reports.sh "$REPORT_NAME"
-
-      - name: 保存部署诊断
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ci-backend-deploy-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-reports/backend_deploy.enc
-          if-no-files-found: error
-          retention-days: 7
-
   release:
     name: 验证并发布 macOS 产物
-    if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' && needs.ci.result == 'success' &&
-        needs.prepare.outputs.release == 'true' &&
-        ((needs.prepare.outputs.deploy == 'true' && needs.deploy.result == 'success') ||
-         (needs.prepare.outputs.deploy == 'false' && needs.deploy.result == 'skipped')) }}
-    needs: [prepare, ci, deploy]
+    needs: [prepare, ci]
+    if: needs.prepare.outputs.run == 'true'
     runs-on: macos-26
     timeout-minutes: 180
     environment: astrionyx-release
@@ -688,6 +440,7 @@ jobs:
         working-directory: src
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      MAIN_SHA: ${{ needs.prepare.outputs.main_sha }}
       REPORT_NAME: macos_release
       REPORT_PATHS: ""
       ASTX_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
@@ -869,23 +622,21 @@ jobs:
           retention-days: 7
 
   finish:
-    name: 登记本次发布或部署结果
+    name: 登记本次应用发布结果
     if: ${{ always() && needs.prepare.outputs.run == 'true' }}
-    needs: [prepare, ci, release, deploy]
+    needs: [prepare, ci, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: astrionyx
     steps:
       - *checkout-infra
       - *setup-node
-      - name: 回写本次发布或部署结果
+      - name: 回写本次应用发布结果
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
           SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
-          RELEASE_REQUIRED: ${{ needs.prepare.outputs.release }}
-          DEPLOY_REQUIRED: ${{ needs.prepare.outputs.deploy }}
-          DEPLOY_SHA: ${{ needs.prepare.outputs.deploy_sha }}
           CHECK_RESULTS: ${{ toJSON(needs) }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: node scripts/source-delivery.mjs finish
 
   cleanup:
@@ -900,7 +651,7 @@ jobs:
           needs.desktop_macos_sanitizer.result == 'skipped' &&
           needs.desktop_macos_integration.result == 'skipped' &&
           needs.ci.result == 'skipped' && needs.finish.result == 'skipped' &&
-          needs.release.result == 'skipped' && needs.deploy.result == 'skipped') ||
+          needs.release.result == 'skipped') ||
          (needs.prepare.outputs.run == 'true' &&
           needs.web_tests.result == 'success' &&
           needs.go_tests.result == 'success' &&
@@ -909,10 +660,7 @@ jobs:
           needs.desktop_macos_sanitizer.result == 'success' &&
           needs.desktop_macos_integration.result == 'success' &&
           needs.ci.result == 'success' && needs.finish.result == 'success' &&
-          ((needs.prepare.outputs.release == 'true' && needs.release.result == 'success') ||
-           (needs.prepare.outputs.release == 'false' && needs.release.result == 'skipped')) &&
-          ((needs.prepare.outputs.deploy == 'true' && needs.deploy.result == 'success') ||
-           (needs.prepare.outputs.deploy == 'false' && needs.deploy.result == 'skipped')))) }}
+          needs.release.result == 'success')) }}
     needs:
       [
         prepare,
@@ -924,7 +672,6 @@ jobs:
         desktop_macos_integration,
         ci,
         release,
-        deploy,
         finish,
       ]
     runs-on: ubuntu-latest

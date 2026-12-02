@@ -7,7 +7,6 @@ import {
   assertPrivateSource,
   executionRepository,
   latestSourceStatus,
-  requireSourceInMain,
   runURL,
   sourceInMain,
   sourceRepository,
@@ -17,12 +16,6 @@ import {
 const shaPattern = /^[0-9a-f]{40}$/;
 const tagPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const deliveryContext = "delivery/infra";
-const backendRoots = [
-  "apps/api/",
-  "packages/gacha-core/",
-  "packages/gacha-fetch/",
-];
-
 function checkedSHA(sha) {
   if (!shaPattern.test(sha ?? "")) throw new Error("Invalid source SHA.");
   return sha;
@@ -56,70 +49,6 @@ function git(...args) {
   if (result.error || result.status !== 0)
     throw new Error("Source Git operation failed.");
   return result.stdout.trimEnd();
-}
-
-function backendPath(path) {
-  if (!backendRoots.some((root) => path.startsWith(root))) return false;
-  if (path.startsWith("packages/gacha-core/analytics/")) return false;
-  if (/\.(md|log|test)$/.test(path)) return false;
-  return !/^apps\/api\/(?:\.env(?:\..*)?$|server$|(?:bin|tmp)\/|coverage)/.test(
-    path,
-  );
-}
-
-function backendRevision(sha) {
-  const history = git(
-    "log",
-    "--format=%H",
-    "--name-only",
-    "-z",
-    "--first-parent",
-    "--diff-merges=first-parent",
-    "--no-renames",
-    sha,
-    "--",
-    ...backendRoots,
-  ).split("\0");
-  let commit;
-  for (const entry of history) {
-    const value = entry.replace(/^\n+/, "");
-    if (shaPattern.test(value)) commit = value;
-    else if (backendPath(value)) return checkedSHA(commit);
-  }
-  throw new Error("Backend source history is missing.");
-}
-
-function backendChanged(from, to) {
-  return git(
-    "diff",
-    "--name-only",
-    "--no-renames",
-    "-z",
-    from,
-    to,
-    "--",
-    ...backendRoots,
-  )
-    .split("\0")
-    .some(backendPath);
-}
-
-function backendRequired(sha) {
-  const deployments = api(
-    `repos/${sourceRepository}/deployments?environment=production&per_page=100`,
-    { paginate: true },
-  )
-    .flat()
-    .filter((value) => value.environment === "production")
-    .sort((a, b) => b.id - a.id);
-  const latest = deployments[0];
-  if (!latest) return true;
-  const previous = checkedSHA(latest.sha);
-  const states = api(
-    `repos/${sourceRepository}/deployments/${latest.id}/statuses?per_page=100`,
-  );
-  const success = states.sort((a, b) => b.id - a.id)[0]?.state === "success";
-  return !success || backendChanged(previous, sha);
 }
 
 function tagSHA(tag) {
@@ -183,105 +112,45 @@ function releasePlan(tag, retry) {
   return { sha, tag };
 }
 
-function stages(plan) {
-  return [
-    ...(plan.release ? [{ sha: plan.sha, context: "release/infra" }] : []),
-    ...(plan.deploy
-      ? [{ sha: checkedSHA(plan.deploy_sha), context: "deploy/infra" }]
-      : []),
-  ];
-}
-
-function begin(plan) {
-  status(plan.sha, "pending", deliveryContext);
-  for (const stage of stages(plan)) status(stage.sha, "pending", stage.context);
-  try {
-    output({
-      run: true,
-      sha: plan.sha,
-      tag: plan.tag,
-      release: plan.release,
-      deploy: plan.deploy,
-      deploy_sha: plan.deploy_sha,
-    });
-  } catch (error) {
-    for (const stage of stages(plan))
-      status(stage.sha, "failure", stage.context);
-    status(plan.sha, "failure", deliveryContext);
-    throw error;
-  }
-}
-
 function prepare() {
   const sha = checkedSHA(process.env.SOURCE_SHA);
   if (git("rev-parse", "HEAD") !== sha || git("status", "--porcelain"))
     throw new Error("Source checkout is not the fixed clean commit.");
-  requireSourceInMain(sha);
-  const retry = process.env.RETRY_DELIVERY === "true";
-  const tag = process.env.RELEASE_TAG;
-  const release = tag ? releasePlan(tag, retry) : null;
-  const source = release?.sha ?? sha;
-  if (source !== sha) git("merge-base", "--is-ancestor", source, sha);
-  let checkpoint = "";
-  if (backendRequired(sha)) {
-    if (source !== sha && backendChanged(source, sha)) {
-      throw new Error("Release and main require different backend sources.");
-    }
-    const revision = backendRevision(sha);
-    if (retry || !latestSourceStatus(revision, "deploy/infra"))
-      checkpoint = revision;
-    else if (release)
-      throw new Error("Required deployment needs an explicit retry.");
+  const release = releasePlan(
+    process.env.RELEASE_TAG,
+    process.env.RETRY_DELIVERY === "true",
+  );
+  if (!release) return output({ run: false });
+  git("merge-base", "--is-ancestor", release.sha, sha);
+  status(release.sha, "pending", deliveryContext);
+  status(release.sha, "pending", "release/infra");
+  try {
+    output({ run: true, sha: release.sha, tag: release.tag });
+  } catch (error) {
+    status(release.sha, "failure", "release/infra");
+    status(release.sha, "failure", deliveryContext);
+    throw error;
   }
-  if (!checkpoint && !release) return output({ run: false });
-  begin({
-    sha: source,
-    tag: release?.tag ?? "",
-    release: Boolean(release),
-    deploy: Boolean(checkpoint),
-    deploy_sha: checkpoint,
-  });
 }
 
 function finish() {
   const sha = checkedSHA(process.env.SOURCE_SHA);
-  if (latestSourceStatus(sha, deliveryContext)?.target_url !== runURL()) {
+  const contexts = ["release/infra", deliveryContext];
+  if (
+    contexts.some(
+      (context) => latestSourceStatus(sha, context)?.target_url !== runURL(),
+    )
+  ) {
     console.log("Superseded delivery result ignored.");
     return;
   }
   const results = JSON.parse(process.env.CHECK_RESULTS ?? "");
-  const release = process.env.RELEASE_REQUIRED;
-  const deploy = process.env.DEPLOY_REQUIRED;
-  const flags =
-    [release, deploy].every((value) => ["true", "false"].includes(value)) &&
-    (release === "true" || deploy === "true");
-  const plan = {
-    sha,
-    release: release === "true",
-    deploy: deploy === "true",
-    deploy_sha: process.env.DEPLOY_SHA,
-  };
-  const current = stages(plan).every(
-    (stage) =>
-      latestSourceStatus(stage.sha, stage.context)?.target_url === runURL(),
+  const passed = ["prepare", "ci", "release"].every(
+    (job) => results[job]?.result === "success",
   );
-  const backendOK =
-    flags &&
-    current &&
-    results.prepare?.result === "success" &&
-    results.ci?.result === "success" &&
-    results.deploy?.result === (deploy === "true" ? "success" : "skipped");
-  const valid =
-    backendOK &&
-    results.release?.result === (release === "true" ? "success" : "skipped");
-  for (const stage of stages(plan)) {
-    if (latestSourceStatus(stage.sha, stage.context)?.target_url === runURL()) {
-      const passed = stage.context === "deploy/infra" ? backendOK : valid;
-      status(stage.sha, passed ? "success" : "failure", stage.context);
-    }
-  }
-  status(sha, valid ? "success" : "failure", deliveryContext);
-  if (!valid) throw new Error("Required delivery stages must succeed.");
+  for (const context of contexts)
+    status(sha, passed ? "success" : "failure", context);
+  if (!passed) throw new Error("Required delivery stages must succeed.");
 }
 
 function main(command) {
@@ -290,7 +159,7 @@ function main(command) {
     process.env.GITHUB_REF !== "refs/heads/main" ||
     !process.env.GITHUB_OUTPUT ||
     process.env.GITHUB_EVENT_NAME !== "workflow_dispatch" ||
-    (process.env.RELEASE_TAG && !tagPattern.test(process.env.RELEASE_TAG))
+    !tagPattern.test(process.env.RELEASE_TAG ?? "")
   )
     throw new Error("Invalid delivery context.");
   assertPrivateSource();

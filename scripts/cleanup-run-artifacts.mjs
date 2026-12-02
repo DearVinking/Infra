@@ -22,7 +22,7 @@ export function assertSuccessfulRun(needs) {
   }
   if (plan.run === "false") {
     if (
-      [...checkJobs, "ci", "release", "deploy", "finish"].some(
+      [...checkJobs, "ci", "release", "finish"].some(
         (name) => needs[name]?.result !== "skipped",
       )
     ) {
@@ -34,13 +34,8 @@ export function assertSuccessfulRun(needs) {
   if (needs.ci?.result !== "success" || needs.finish?.result !== "success") {
     throw new Error("The current run must be complete.");
   }
-  for (const stage of ["release", "deploy"]) {
-    if (
-      !["false", "true"].includes(plan[stage]) ||
-      needs[stage]?.result !== (plan[stage] === "true" ? "success" : "skipped")
-    ) {
-      throw new Error("The planned delivery stages must be successful.");
-    }
+  if (needs.release?.result !== "success") {
+    throw new Error("The application release must be successful.");
   }
 }
 
