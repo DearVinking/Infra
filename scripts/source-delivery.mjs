@@ -3,6 +3,7 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { api } from "./source-api.mjs";
+import { backendPath, productionReady } from "./production-ready.mjs";
 import {
   assertPrivateSource,
   executionRepository,
@@ -122,6 +123,21 @@ function prepare() {
   );
   if (!release) return output({ run: false });
   git("merge-base", "--is-ancestor", release.sha, sha);
+  if (release.sha !== sha && !productionReady(sha, sourceRepository)) {
+    const changed = git(
+      "diff",
+      "--no-renames",
+      "--name-only",
+      "-z",
+      release.sha,
+      sha,
+    );
+    if (changed.split("\0").some(backendPath)) {
+      throw new Error(
+        "Release and pending main deployment require different backend sources.",
+      );
+    }
+  }
   status(release.sha, "pending", deliveryContext);
   status(release.sha, "pending", "release/infra");
   try {

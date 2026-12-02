@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { api } from "./source-api.mjs";
 
-function backendPath(path) {
+export function backendPath(path) {
   if (path === ".dockerignore") return true;
   if (!/^(apps\/api|packages\/gacha-(core|fetch))\//.test(path)) return false;
   if (path.startsWith("packages/gacha-core/analytics/")) return false;
