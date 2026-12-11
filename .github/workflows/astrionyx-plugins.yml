@@ -1,0 +1,231 @@
+name: Astrionyx 插件检查与发行
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 私有插件仓库的源码提交 SHA
+        required: true
+        type: string
+      mode:
+        description: 检查、正式发行或预览
+        required: true
+        type: choice
+        options: [verify, official, preview]
+      version:
+        description: 发行版本（与 workspace 一致）
+        type: string
+      minimum-host-version:
+        description: 发行所需最低宿主版本
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astrionyx-plugins-${{ inputs.mode == 'verify' && inputs.sha || 'release' }}
+  cancel-in-progress: ${{ inputs.mode == 'verify' }}
+
+env:
+  SOURCE_REPOSITORY: DearVinking/Astrionyx-Plugins
+  QUIET: ${{ github.workspace }}/scripts/quiet.sh
+  CI_CONTEXT: ${{ inputs.mode == 'verify' && 'ci/infra' || 'release/infra' }}
+
+jobs:
+  prepare:
+    if: github.repository == 'DearVinking/Infra' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: astrionyx
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: 绑定源码与运行
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ inputs.sha }}
+          RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          sha=$(gh api "repos/$SOURCE_REPOSITORY/commits/$SOURCE_SHA" --jq .sha)
+          if [[ "$RELEASE_MODE" != verify ]]; then
+            comparison=$(gh api "repos/$SOURCE_REPOSITORY/compare/$sha...main" --jq .status)
+            [[ "$comparison" == ahead || "$comparison" == identical ]]
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          gh api --method POST "repos/$SOURCE_REPOSITORY/statuses/$sha" \
+            -f "context=$CI_CONTEXT" -f state=pending -f description='Infra plugin checks' \
+            -f "target_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --silent
+
+  verify:
+    name: macOS Rust 与插件封装检查
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: astrionyx
+    defaults: &source-run
+      run:
+        working-directory: src
+    env:
+      REPORT_NAME: plugin_verify
+      REPORT_PATHS: ""
+    steps:
+      - &checkout-infra
+        name: 检出 Infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &setup-node
+        name: 设置 Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24.x"
+          package-manager-cache: false
+      - &checkout-source
+        name: 检出固定插件源码
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: '"$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 1'
+      - name: 安装固定 Rust 工具链
+        run: |
+          test "$(uname -m)" = arm64
+          "$QUIET" rust-toolchain rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+      - name: 检查源码、安装合同与发行编译
+        run: |
+          "$QUIET" rust-format cargo fmt --check
+          "$QUIET" rust-test cargo test --workspace --locked
+          "$QUIET" rust-clippy cargo clippy --workspace --all-targets --locked -- -D warnings
+          "$QUIET" release-tests node --test release/*.test.mjs
+          "$QUIET" release-build cargo build --release --workspace --locked --target aarch64-apple-darwin
+      - &seal-reports
+        name: 加密检查日志
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          CI_JOB_RESULT: ${{ job.status }}
+        run: '"$QUIET" prepare-reports bash scripts/ci-reports.sh "$REPORT_NAME"'
+      - &upload-reports
+        name: 保存加密诊断
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: plugin-${{ env.REPORT_NAME }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-reports/${{ env.REPORT_NAME }}.enc
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: 签名并发行插件
+    needs: [prepare, verify]
+    if: inputs.mode != 'verify'
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: plugin-${{ inputs.mode }}
+    defaults: *source-run
+    env:
+      ASTX_SIGN_IDENTITY: ${{ vars.ASTX_SIGN_IDENTITY }}
+      SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+      RELEASE_MODE: ${{ inputs.mode }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      MINIMUM_HOST_VERSION: ${{ inputs.minimum-host-version }}
+      REPORT_NAME: plugin_release
+      REPORT_PATHS: ""
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - *checkout-source
+      - name: 设置临时签名路径
+        run: |
+          printf 'ASTX_SIGNING_KEYCHAIN=%s/astrionyx-signing.keychain-db\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'ASTX_CERTIFICATE_P12=%s/astrionyx-signing.p12\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'ASTX_PLUGIN_KEY_FILE=%s/astrionyx-plugin-key.pem\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: 检查可信发行入口与凭据
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
+          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
+          PLUGIN_KEY_PEM: ${{ secrets.ASTX_PLUGIN_KEY_PEM }}
+        run: |
+          test "$(uname -m)" = arm64
+          test -n "$CERTIFICATE_BASE64"
+          test -n "$ASTX_CERTIFICATE_PASSWORD"
+          test -n "$PLUGIN_KEY_PEM"
+          "$QUIET" release-preflight node release/release.mjs --mode "$RELEASE_MODE" --preflight --publish
+      - name: 安装固定 Rust 工具链
+        run: '"$QUIET" rust-toolchain rustup toolchain install 1.98.1 --profile minimal'
+      - name: 准备临时签名凭据
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
+          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
+          PLUGIN_KEY_PEM: ${{ secrets.ASTX_PLUGIN_KEY_PEM }}
+        run: |
+          umask 077
+          printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$ASTX_CERTIFICATE_P12"
+          printf '%s' "$PLUGIN_KEY_PEM" > "$ASTX_PLUGIN_KEY_FILE"
+          signing_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$signing_password"
+          security create-keychain -p "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$ASTX_SIGNING_KEYCHAIN"
+          security unlock-keychain -p "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
+          security import "$ASTX_CERTIFICATE_P12" -k "$ASTX_SIGNING_KEYCHAIN" -P "$ASTX_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
+          security list-keychains -d user -s "$ASTX_SIGNING_KEYCHAIN"
+      - name: 编译、验签并上传到私有 Release
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+        run: |
+          "$QUIET" plugin-release node release/release.mjs --mode "$RELEASE_MODE" --version "$RELEASE_VERSION" \
+            --minimum-host-version "$MINIMUM_HOST_VERSION" \
+            --output "$RUNNER_TEMP/astrionyx-packages" --publish
+      - name: 清理临时签名材料
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          cleanup_result=0
+          rm -f "$ASTX_CERTIFICATE_P12" "$ASTX_PLUGIN_KEY_FILE" || cleanup_result=$?
+          if [ -f "$ASTX_SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$ASTX_SIGNING_KEYCHAIN" || cleanup_result=$?
+          fi
+          exit "$cleanup_result"
+      - *seal-reports
+      - *upload-reports
+
+  finish:
+    name: 回写插件检查与发行结果
+    if: ${{ always() && needs.prepare.outputs.sha != '' }}
+    needs: [prepare, verify, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: astrionyx
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 回写固定源码提交
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          CI_RESULT: ${{ needs.verify.result == 'success' && (inputs.mode == 'verify' || needs.release.result == 'success') && 'success' || 'failure' }}
+        run: |
+          node scripts/source-ci.mjs finish
+          [[ "$CI_RESULT" == success ]]
+
+  cleanup:
+    name: 清理成功运行的 Actions 产物
+    needs: finish
+    if: ${{ always() && needs.finish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 清空本轮产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/cleanup-run-artifacts.mjs

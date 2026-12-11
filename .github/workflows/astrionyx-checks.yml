@@ -1,0 +1,367 @@
+name: Astrionyx 应用检查
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+    outputs:
+      sha:
+        value: ${{ jobs.prepare.outputs.sha }}
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24.x"
+  SOURCE_REPOSITORY: DearVinking/Astrionyx
+  CI_CONTEXT: ci/infra
+  QUIET: ${{ github.workspace }}/scripts/quiet.sh
+
+jobs:
+  prepare:
+    name: 登记检查源码
+    if: github.repository == 'DearVinking/Infra' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: astrionyx
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    env:
+      REPORT_NAME: ci_prepare
+      REPORT_PATHS: ""
+    steps:
+      - &checkout-infra
+        name: 检出 Infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &setup-node
+        name: 设置 Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: 绑定源码提交并登记检查
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_REF: ${{ inputs.sha }}
+        run: node scripts/source-ci.mjs start
+      - name: 整理检查准备诊断
+        if: always()
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          CI_JOB_RESULT: ${{ job.status }}
+        run: '"$QUIET" prepare-reports bash scripts/ci-reports.sh "$REPORT_NAME"'
+      - name: 保存检查准备诊断
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ci-prepare-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-reports/ci_prepare.enc
+          if-no-files-found: error
+          retention-days: 7
+
+  web_tests:
+    name: Web quality and coverage
+    needs: prepare
+    # 不依赖 macOS 工具链，放到 ubuntu 以免占用 macos-26 的 runner 配额。
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: astrionyx
+    defaults: &source-run
+      run:
+        working-directory: src
+    env:
+      REPORT_NAME: web_tests
+      REPORT_PATHS: coverage/lcov.info
+    steps:
+      - *checkout-infra
+      - &checkout-source
+        name: 检出固定提交
+        id: tools
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 1
+          "$QUIET" tool-versions node scripts/source-tools.mjs
+
+      - &setup-pnpm
+        name: 设置 pnpm
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+          package_json_file: tool-versions.json
+          run_install: false
+          cache: false
+
+      - *setup-node
+      - &setup-go
+        name: 设置 Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: ${{ steps.tools.outputs.go }}
+          cache: false
+
+      - &install-node
+        name: 安装依赖
+        run: |
+          "$QUIET" install pnpm install --frozen-lockfile
+
+      - name: 检查 Web 代码、类型、配置及依赖边界
+        run: '"$QUIET" lint-web pnpm lint:web'
+
+      - name: 生成 Web 覆盖率
+        run: |
+          "$QUIET" web-coverage pnpm test:coverage --test-concurrency=2 --test-reporter=spec
+
+      - &seal-reports
+        name: 整理报告与诊断
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          CI_JOB_RESULT: ${{ job.status }}
+        run: |
+          "$QUIET" prepare-reports bash scripts/ci-reports.sh "$REPORT_NAME"
+
+      - &upload-reports
+        name: 保存检查报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ci-${{ env.REPORT_NAME }}
+          path: ${{ runner.temp }}/ci-reports/${{ env.REPORT_NAME }}.enc
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  go_tests:
+    name: Desktop Go test coverage (${{ matrix.group }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: astrionyx
+    defaults: *source-run
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [large_import, remaining]
+    env:
+      REPORT_NAME: go_tests-${{ matrix.group }}
+      REPORT_PATHS: coverage/go-tests
+      SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+      GO_TEST_GROUP: ${{ matrix.group }}
+    steps:
+      - *checkout-infra
+      - *checkout-source
+      - *setup-node
+      - *setup-go
+      - name: 检查 SQLite 与桌面核心
+        run: |
+          "$QUIET" desktop-core node "$GITHUB_WORKSPACE/scripts/go-test-groups.mjs" run "$GO_TEST_GROUP"
+      - name: 验证桌面跨平台编译
+        if: matrix.group == 'remaining'
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            "$QUIET" "desktop-$arch" env CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go -C apps/desktop/core test -c -o "$RUNNER_TEMP/desktop-$arch.test.exe"
+          done
+      - name: 检查桌面统计规则
+        if: matrix.group == 'remaining'
+        run: '"$QUIET" desktop-analytics go -C packages/gacha-core test -race -count=1 ./analytics/...'
+      - *seal-reports
+      - *upload-reports
+
+  desktop_macos:
+    name: macOS desktop quality
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 90
+    environment: astrionyx
+    defaults: *source-run
+    env:
+      REPORT_NAME: desktop_macos
+      REPORT_PATHS: coverage/macos
+    steps:
+      - *checkout-infra
+      - *checkout-source
+      - &select-xcode
+        name: 选择 Xcode 26.5
+        run: sudo xcode-select -s /Applications/Xcode_26.5.app
+      - *setup-pnpm
+      - *setup-node
+      - *setup-go
+      - *install-node
+      - name: 检查桌面 Go 代码和依赖漏洞
+        env:
+          AST_GO_QUALITY_SCOPE: desktop
+        run: '"$QUIET" lint-go pnpm lint:go'
+      - name: 构建并校验 macOS 宿主
+        run: |
+          "$QUIET" desktop-check pnpm desktop:macos check
+      - name: 检查 Swift 格式与规则
+        run: |
+          "$QUIET" swift-lint pnpm lint:macos
+      - name: 生成 macOS 覆盖率
+        env:
+          AST_TEST_RELEASE_TIMEOUT: "true"
+        run: |
+          "$QUIET" swift-coverage pnpm test:macos:coverage
+      - name: 检查未使用的 Swift 声明
+        run: |
+          "$QUIET" swift-unused node script/macos-quality.mjs unused --skip-build
+      - name: 检查独立 C Helper
+        run: '"$QUIET" helper-tests sh apps/desktop/macos/Tests/CollectorHelperTests/run.sh'
+      - *seal-reports
+      - *upload-reports
+
+  desktop_macos_go:
+    name: macOS Go race
+    needs: [prepare, desktop_macos]
+    # Go race 不依赖 Xcode 26.5，使用 macos-15 避开 macos-26 的容量挤兑。
+    runs-on: macos-15
+    timeout-minutes: 180
+    environment: astrionyx
+    defaults: *source-run
+    env:
+      REPORT_NAME: desktop_macos_go
+      REPORT_PATHS: coverage/go-tests
+      SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - *checkout-infra
+      - *checkout-source
+      - *setup-node
+      - *setup-go
+      - name: 检查桌面 Go race（大文件导入）
+        id: large_import
+        run: '"$QUIET" desktop-race-large node "$GITHUB_WORKSPACE/scripts/go-test-groups.mjs" run large_import'
+      - name: 检查桌面 Go race（其余用例）
+        if: ${{ !cancelled() && (steps.large_import.outcome == 'success' || steps.large_import.outcome == 'failure') }}
+        run: '"$QUIET" desktop-race-remaining node "$GITHUB_WORKSPACE/scripts/go-test-groups.mjs" run remaining'
+      - *seal-reports
+      - *upload-reports
+
+  desktop_macos_sanitizer:
+    name: macOS sanitizer
+    # 与 desktop_macos 错开，使 macos-26 同时只有 2 个 job 申请 runner。
+    needs: [prepare, web_tests]
+    runs-on: macos-26
+    timeout-minutes: 120
+    environment: astrionyx
+    defaults: *source-run
+    env:
+      REPORT_NAME: desktop_macos_sanitizer
+      REPORT_PATHS: coverage/macos
+    steps:
+      - *checkout-infra
+      - *checkout-source
+      - *select-xcode
+      - *setup-node
+      - *setup-go
+      - name: 运行 Address Sanitizer
+        run: '"$QUIET" swift-sanitizer-address node script/macos-quality.mjs sanitize address'
+      - name: 运行 Thread Sanitizer
+        if: ${{ !cancelled() }}
+        run: '"$QUIET" swift-sanitizer-thread node script/macos-quality.mjs sanitize thread'
+      - *seal-reports
+      - *upload-reports
+
+  desktop_macos_integration:
+    name: macOS real API integration
+    needs: [prepare, desktop_macos_sanitizer]
+    runs-on: macos-26
+    timeout-minutes: 90
+    environment: astrionyx
+    defaults: *source-run
+    env:
+      REPORT_NAME: desktop_macos_integration
+      REPORT_PATHS: coverage/macos
+    steps:
+      - *checkout-infra
+      - *checkout-source
+      - *select-xcode
+      - *setup-node
+      - *setup-go
+      - name: 安装 PostgreSQL
+        run: brew install postgresql@18
+      - name: 运行隔离 API 集成测试
+        run: |
+          "$QUIET" integration env AST_TEST_POSTGRES_BIN="$(brew --prefix postgresql@18)/bin" node script/macos-integration.mjs
+      - *seal-reports
+      - *upload-reports
+
+  ci:
+    name: 汇总应用 CI
+    outputs:
+      sha: ${{ needs.prepare.outputs.sha }}
+    if: ${{ always() && needs.prepare.outputs.sha != '' }}
+    needs:
+      [
+        prepare,
+        web_tests,
+        go_tests,
+        desktop_macos,
+        desktop_macos_go,
+        desktop_macos_sanitizer,
+        desktop_macos_integration,
+      ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: astrionyx
+    defaults: *source-run
+    env:
+      REPORT_NAME: build
+      REPORT_PATHS: apps/api/coverage-desktop.out coverage/go-tests
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 要求全部检查成功
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          CHECK_RESULTS: ${{ toJSON(needs) }}
+        run: node scripts/source-ci.mjs gate
+      - name: 下载 Go 检查报告
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: ci-go_tests-*
+          path: ${{ runner.temp }}/ci-go-download
+          merge-multiple: true
+      - name: 下载 macOS Go 检查报告
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ci-desktop_macos_go
+          path: ${{ runner.temp }}/ci-macos-go-download
+      - name: 合并 Go 测试清单与覆盖率
+        working-directory: ${{ github.workspace }}
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          "$QUIET" go-reports bash -euo pipefail -c '
+            mkdir -p "$RUNNER_TEMP/go-reports" "$RUNNER_TEMP/go-macos-reports"
+            for group in large_import remaining; do
+              node scripts/ci-artifacts.mjs open "$RUNNER_TEMP/ci-go-download/go_tests-$group.enc" "$RUNNER_TEMP/go-reports/$group.tar.gz"
+              tar -xzf "$RUNNER_TEMP/go-reports/$group.tar.gz" -C "$RUNNER_TEMP/go-reports" "coverage/go-tests/$group"
+            done
+            node scripts/ci-artifacts.mjs open "$RUNNER_TEMP/ci-macos-go-download/desktop_macos_go.enc" "$RUNNER_TEMP/go-macos-reports/reports.tar.gz"
+            tar -xzf "$RUNNER_TEMP/go-macos-reports/reports.tar.gz" -C "$RUNNER_TEMP/go-macos-reports" coverage/go-tests
+            env GITHUB_WORKSPACE="$RUNNER_TEMP/go-macos-merge" node scripts/go-test-groups.mjs merge "$RUNNER_TEMP/go-macos-reports/coverage/go-tests"
+            node scripts/go-test-groups.mjs merge "$RUNNER_TEMP/go-reports/coverage/go-tests"
+          '
+      - *seal-reports
+      - *upload-reports
+      - name: 回写原提交的检查结果
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          CI_RESULT: ${{ job.status == 'success' && 'success' || 'failure' }}
+        run: node scripts/source-ci.mjs finish

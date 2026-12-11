@@ -1,0 +1,368 @@
+name: Astrionyx 应用发布
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已推送的应用版本标签（主.次.修订）
+        required: true
+        type: string
+      retry:
+        description: 人工恢复已失败或待处理阶段；自动事件转发关闭
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astrionyx-desktop-stable-release
+  queue: max
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24.x"
+  SOURCE_REPOSITORY: DearVinking/Astrionyx
+  QUIET: ${{ github.workspace }}/scripts/quiet.sh
+
+jobs:
+  prepare:
+    name: 判断应用发布条件
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: astrionyx
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      main_sha: ${{ steps.snapshot.outputs.sha }}
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      REPORT_NAME: delivery_prepare
+      REPORT_PATHS: ""
+    steps:
+      - &checkout-infra
+        name: 检出 Infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - &setup-node
+        name: 设置 Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: 检查交付配置
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+        run: |
+          test -n "$CI_TOKEN"
+          test -n "$ENCRYPTION_PASSPHRASE"
+
+      - name: 解析源码快照
+        id: snapshot
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+        run: node scripts/source-delivery.mjs snapshot
+
+      - name: 检出触发判断所需历史
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ steps.snapshot.outputs.sha }}
+        run: |
+          "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 0
+
+      - name: 确认应用发布版本
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ steps.snapshot.outputs.sha }}
+          RETRY_DELIVERY: ${{ github.event_name == 'workflow_dispatch' && inputs.retry }}
+        run: |
+          "$QUIET" prepare-delivery node scripts/source-delivery.mjs prepare
+
+      - name: 整理触发判断诊断
+        if: always()
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          CI_JOB_RESULT: ${{ job.status }}
+        run: |
+          "$QUIET" prepare-reports bash scripts/ci-reports.sh "$REPORT_NAME"
+
+      - name: 保存触发判断诊断
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: delivery-prepare-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-reports/delivery_prepare.enc
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    name: 应用质量检查
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
+    uses: ./.github/workflows/astrionyx-checks.yml
+    with:
+      sha: ${{ needs.prepare.outputs.sha }}
+    secrets: inherit
+
+  ci:
+    name: 确认生产后端就绪
+    needs: [prepare, checks]
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: astrionyx
+    outputs:
+      sha: ${{ needs.checks.outputs.sha }}
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 等待源码仓库的生产后端就绪
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          MAIN_SHA: ${{ needs.prepare.outputs.main_sha }}
+        run: node scripts/source-ci.mjs wait-production
+
+  release:
+    name: 验证并发布 macOS 产物
+    needs: [prepare, ci]
+    if: needs.prepare.outputs.run == 'true'
+    runs-on: macos-26
+    timeout-minutes: 180
+    environment: astrionyx-release
+    defaults:
+      run:
+        working-directory: src
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      MAIN_SHA: ${{ needs.prepare.outputs.main_sha }}
+      REPORT_NAME: macos_release
+      REPORT_PATHS: ""
+      ASTX_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+      ASTX_SIGN_IDENTITY: ${{ vars.ASTX_SIGN_IDENTITY }}
+    steps:
+      - name: 设置临时签名路径
+        working-directory: ${{ github.workspace }}
+        run: |
+          printf 'ASTX_SIGNING_KEYCHAIN=%s/astrionyx-signing.keychain-db\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'ASTX_CERTIFICATE_P12=%s/astrionyx-signing.p12\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - *checkout-infra
+      - *setup-node
+
+      - name: 检查发行配置
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
+          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
+          DESKTOP_RELEASE_SETTINGS_TOKEN: ${{ secrets.DESKTOP_RELEASE_SETTINGS_TOKEN }}
+        run: |
+          missing=()
+          for name in CI_TOKEN ENCRYPTION_PASSPHRASE SPARKLE_PRIVATE_KEY DESKTOP_RELEASE_SETTINGS_TOKEN ASTX_SPARKLE_PUBLIC_KEY ASTX_SIGN_IDENTITY CERTIFICATE_BASE64 ASTX_CERTIFICATE_PASSWORD; do
+            [[ -n "${!name:-}" ]] || missing+=("$name")
+          done
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error::缺少发行配置（environment astrionyx-release）: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: 绑定版本 tag 与本次成功检查
+        id: source
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.ci.outputs.sha }}
+        run: node scripts/source-ci.mjs release-source
+
+      - name: 检出固定提交
+        id: tools
+        working-directory: ${{ github.workspace }}
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 1
+          "$QUIET" tool-versions node scripts/source-tools.mjs
+
+      - name: 选择 Xcode 26.5
+        run: sudo xcode-select -s /Applications/Xcode_26.5.app
+
+      - name: 设置 pnpm
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+          package_json_file: tool-versions.json
+          run_install: false
+          cache: false
+
+      - name: 校验版本、公钥及不可变发布设置
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          ASTX_RELEASE_SETTINGS_TOKEN: ${{ secrets.DESKTOP_RELEASE_SETTINGS_TOKEN }}
+        run: |
+          "$QUIET" release-preflight env \
+            GITHUB_REPOSITORY="$SOURCE_REPOSITORY" \
+            GITHUB_SHA="$SOURCE_SHA" GITHUB_REF_TYPE=tag \
+            GITHUB_REF="refs/tags/$RELEASE_TAG" GITHUB_REF_NAME="$RELEASE_TAG" \
+            node script/desktop-release.mjs preflight
+
+      - name: 设置 Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: ${{ steps.tools.outputs.go }}
+          cache: false
+
+      - name: 安装依赖
+        run: |
+          "$QUIET" install pnpm install --frozen-lockfile
+
+      - name: 获取固定 Sparkle 的官方签名工具
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          "$QUIET" sparkle-tools bash -euo pipefail <<'SH'
+          version="$(node --input-type=module -e 'import fs from "node:fs"; const data=JSON.parse(fs.readFileSync("apps/desktop/macos/Package.resolved","utf8")); const version=data.pins.find(pin=>pin.identity==="sparkle").state.version; if(!/^\d+\.\d+\.\d+$/.test(version))process.exit(1); process.stdout.write(version)')"
+          gh api "repos/sparkle-project/Sparkle/releases/tags/${version}" > "$RUNNER_TEMP/sparkle-release.json"
+          node --input-type=module - "$RUNNER_TEMP" "$version" <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+          const [directory,version]=process.argv.slice(2);
+          const release=JSON.parse(fs.readFileSync(path.join(directory,"sparkle-release.json"),"utf8"));
+          const assets=release.assets.filter(asset=>asset.name===`Sparkle-${version}.tar.xz`);
+          if(assets.length!==1 || !/^sha256:[a-f0-9]{64}$/.test(assets[0].digest))throw new Error("Sparkle tool digest missing");
+          fs.writeFileSync(path.join(directory,"sparkle.sha256"),`${assets[0].digest.slice(7)}  ${path.join(directory,"sparkle.tar.xz")}\n`);
+          NODE
+          curl --disable --fail --location --proto '=https' --proto-redir '=https' \
+            "https://github.com/sparkle-project/Sparkle/releases/download/${version}/Sparkle-${version}.tar.xz" \
+            --output "$RUNNER_TEMP/sparkle.tar.xz"
+          shasum -a 256 -c "$RUNNER_TEMP/sparkle.sha256"
+          mkdir "$RUNNER_TEMP/astrionyx-sparkle"
+          tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/astrionyx-sparkle"
+          echo "ASTX_SPARKLE_SIGN_UPDATE=$RUNNER_TEMP/astrionyx-sparkle/bin/sign_update" >> "$GITHUB_ENV"
+          SH
+
+      - name: 准备固定证书与临时更新签名材料
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
+          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
+        run: |
+          umask 077
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+          const file=path.join(process.env.RUNNER_TEMP,"astrionyx-sparkle-private-key");
+          fs.writeFileSync(file,process.env.SPARKLE_PRIVATE_KEY,{flag:"wx",mode:0o600});
+          fs.appendFileSync(process.env.GITHUB_ENV,`ASTX_SPARKLE_PRIVATE_KEY_FILE=${file}\n`);
+          NODE
+          printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$ASTX_CERTIFICATE_P12"
+          signing_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$signing_password"
+          security create-keychain -p "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$ASTX_SIGNING_KEYCHAIN"
+          security unlock-keychain -p "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
+          security import "$ASTX_CERTIFICATE_P12" -k "$ASTX_SIGNING_KEYCHAIN" -P "$ASTX_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
+          security list-keychains -d user -s "$ASTX_SIGNING_KEYCHAIN"
+
+      - name: 生成 DMG、更新 ZIP 并验签候选
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          ASTX_RELEASE_SETTINGS_TOKEN: ${{ secrets.DESKTOP_RELEASE_SETTINGS_TOKEN }}
+        run: |
+          "$QUIET" prepare-release env \
+            GITHUB_REPOSITORY="$SOURCE_REPOSITORY" \
+            GITHUB_SHA="$SOURCE_SHA" GITHUB_REF_TYPE=tag \
+            GITHUB_REF="refs/tags/$RELEASE_TAG" GITHUB_REF_NAME="$RELEASE_TAG" \
+            node script/desktop-release.mjs prepare
+
+      - name: 整理调试符号
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+        run: |
+          "$QUIET" prepare-symbols bash -euo pipefail <<'SH'
+          tar -czf "$RUNNER_TEMP/release-symbols.tar.gz" -C apps/desktop/macos/dist Astrionyx.app.dSYM
+          node "$GITHUB_WORKSPACE/scripts/ci-artifacts.mjs" seal "$RUNNER_TEMP/release-symbols.tar.gz" "$RUNNER_TEMP/release-symbols.enc"
+          rm -f "$RUNNER_TEMP/release-symbols.tar.gz"
+          SH
+
+      - name: 保存调试符号
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-release-symbols-${{ needs.prepare.outputs.tag }}-${{ github.run_number }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-symbols.enc
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 发布 Release
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          ASTX_RELEASE_SETTINGS_TOKEN: ${{ secrets.DESKTOP_RELEASE_SETTINGS_TOKEN }}
+        run: |
+          node "$GITHUB_WORKSPACE/scripts/source-ci.mjs" release-source
+          "$QUIET" publish-release env \
+            GITHUB_REPOSITORY="$SOURCE_REPOSITORY" \
+            GITHUB_SHA="$SOURCE_SHA" GITHUB_REF_TYPE=tag \
+            GITHUB_REF="refs/tags/$RELEASE_TAG" GITHUB_REF_NAME="$RELEASE_TAG" \
+            node script/desktop-release.mjs publish \
+            "apps/desktop/macos/dist/releases/${RELEASE_TAG}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}/release.json"
+
+      - name: 整理工作流结果
+        if: always()
+        uses: ./.github/actions/finalize-release
+        env:
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+
+  finish:
+    name: 登记本次应用发布结果
+    if: ${{ always() && needs.prepare.outputs.run == 'true' }}
+    needs: [prepare, ci, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: astrionyx
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 回写本次应用发布结果
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          CHECK_RESULTS: ${{ toJSON(needs) }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: node scripts/source-delivery.mjs finish
+
+  cleanup:
+    name: 清理成功运行的全部 Actions 产物
+    if: >-
+      ${{ always() && !cancelled() && needs.prepare.result == 'success' &&
+        ((needs.prepare.outputs.run == 'false' &&
+          needs.checks.result == 'skipped' && needs.ci.result == 'skipped' &&
+          needs.release.result == 'skipped' && needs.finish.result == 'skipped') ||
+         (needs.prepare.outputs.run == 'true' &&
+          needs.checks.result == 'success' && needs.ci.result == 'success' &&
+          needs.release.result == 'success' && needs.finish.result == 'success')) }}
+    needs: [prepare, checks, ci, release, finish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 清空本轮 Actions 产物并确认无余留
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/cleanup-run-artifacts.mjs
