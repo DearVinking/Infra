@@ -19,6 +19,7 @@ export function assertCIResults(value) {
     "desktop_macos_go",
     "desktop_macos_sanitizer",
     "desktop_macos_integration",
+    "record_sources",
   ]) {
     if (value?.[name]?.result !== "success") {
       throw new Error("Required CI checks must succeed.");

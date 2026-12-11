@@ -24,6 +24,11 @@ apply_env_file() {
     key="${line%%=*}"
     value="${line#*=}"
     key="${key//[[:space:]]/}"
+    if [[ "$env" == plugin-preview || "$env" == plugin-official ]]; then
+      case "$key" in
+        ASTX_SIGN_IDENTITY|ASTX_CERTIFICATE_P12_BASE64|ASTX_CERTIFICATE_PASSWORD) continue ;;
+      esac
+    fi
     if [[ -z "$value" ]]; then
       skip+=("$key")
       continue

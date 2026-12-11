@@ -9,6 +9,8 @@ on:
     outputs:
       sha:
         value: ${{ jobs.prepare.outputs.sha }}
+      platform_sha:
+        value: ${{ jobs.prepare.outputs.platform_sha }}
 
 permissions:
   contents: read
@@ -28,6 +30,7 @@ jobs:
     environment: astrionyx
     outputs:
       sha: ${{ steps.source.outputs.sha }}
+      platform_sha: ${{ steps.platform.outputs.sha }}
     env:
       REPORT_NAME: ci_prepare
       REPORT_PATHS: ""
@@ -49,6 +52,14 @@ jobs:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
           SOURCE_REF: ${{ inputs.sha }}
         run: node scripts/source-ci.mjs start
+      - name: 固定平台记录来源源码
+        id: platform
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+        run: |
+          sha="$(gh api repos/DearVinking/Astrionyx-Plugins/commits/main --jq .sha)"
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
       - name: 整理检查准备诊断
         if: always()
         env:
@@ -215,8 +226,6 @@ jobs:
       - name: 检查未使用的 Swift 声明
         run: |
           "$QUIET" swift-unused node script/macos-quality.mjs unused --skip-build
-      - name: 检查独立 C Helper
-        run: '"$QUIET" helper-tests sh apps/desktop/macos/Tests/CollectorHelperTests/run.sh'
       - *seal-reports
       - *upload-reports
 
@@ -295,6 +304,47 @@ jobs:
       - *seal-reports
       - *upload-reports
 
+  record_sources:
+    name: macOS reviewed record sources
+    needs: [prepare, desktop_macos]
+    runs-on: macos-26
+    timeout-minutes: 45
+    environment: astrionyx
+    env:
+      REPORT_NAME: record_sources
+      REPORT_PATHS: ""
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - *select-xcode
+      - name: 检出固定的平台源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: DearVinking/Astrionyx-Plugins
+          ref: ${{ needs.prepare.outputs.platform_sha }}
+          token: ${{ secrets.CI_TOKEN }}
+          persist-credentials: false
+          path: platform-src
+      - name: 设置 Rust
+        run: '"$QUIET" platform-rust rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy'
+      - name: 检查平台来源格式与 Rust 业务回归
+        working-directory: platform-src
+        run: |
+          "$QUIET" platform-rust-format cargo fmt --manifest-path platform/Cargo.toml --check
+          "$QUIET" platform-rust-tests cargo test --manifest-path platform/Cargo.toml --locked
+          "$QUIET" platform-rust-clippy cargo clippy --manifest-path platform/Cargo.toml --all-targets --locked -- -D warnings
+      - name: 验证任务窗口回调、只读交付与取消
+        working-directory: platform-src
+        run: '"$QUIET" platform-xpc swift test --package-path platform/macos'
+      - name: 验证原生读取和签名边界
+        working-directory: platform-src
+        run: '"$QUIET" platform-broker sh platform/broker/tests/run.sh'
+      - name: 构建并验证平台组件归档
+        working-directory: platform-src
+        run: '"$QUIET" platform-bundle node platform/build.mjs --output "$RUNNER_TEMP/record-sources"'
+      - *seal-reports
+      - *upload-reports
+
   ci:
     name: 汇总应用 CI
     outputs:
@@ -309,6 +359,7 @@ jobs:
         desktop_macos_go,
         desktop_macos_sanitizer,
         desktop_macos_integration,
+        record_sources,
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 45

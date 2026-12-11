@@ -5,8 +5,12 @@ on:
     inputs:
       tag:
         description: 已推送的应用版本标签（主.次.修订）
-        required: true
+        required: false
         type: string
+      candidate:
+        description: 从两个 main 生成私有实机验收草稿，不发布正式版（留空 tag）
+        type: boolean
+        default: false
       retry:
         description: 人工恢复已失败或待处理阶段；自动事件转发关闭
         required: false
@@ -17,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: astrionyx-desktop-stable-release
+  group: astrionyx-desktop-${{ inputs.candidate && 'candidate' || 'stable-release' }}
   queue: max
   cancel-in-progress: false
 
@@ -29,7 +33,7 @@ env:
 jobs:
   prepare:
     name: 判断应用发布条件
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.candidate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: astrionyx
@@ -121,6 +125,7 @@ jobs:
     environment: astrionyx
     outputs:
       sha: ${{ needs.checks.outputs.sha }}
+      platform_sha: ${{ needs.checks.outputs.platform_sha }}
     steps:
       - *checkout-infra
       - *setup-node
@@ -137,7 +142,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     environment: astrionyx-release
-    defaults:
+    defaults: &release-defaults
       run:
         working-directory: src
     env:
@@ -147,8 +152,10 @@ jobs:
       REPORT_PATHS: ""
       ASTX_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       ASTX_SIGN_IDENTITY: ${{ vars.ASTX_SIGN_IDENTITY }}
+      ASTX_PLATFORM_SOURCE_SHA: ${{ needs.ci.outputs.platform_sha }}
     steps:
-      - name: 设置临时签名路径
+      - &signing-paths
+        name: 设置临时签名路径
         working-directory: ${{ github.workspace }}
         run: |
           printf 'ASTX_SIGNING_KEYCHAIN=%s/astrionyx-signing.keychain-db\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -183,7 +190,8 @@ jobs:
           SOURCE_SHA: ${{ needs.ci.outputs.sha }}
         run: node scripts/source-ci.mjs release-source
 
-      - name: 检出固定提交
+      - &checkout-release-source
+        name: 检出固定提交
         id: tools
         working-directory: ${{ github.workspace }}
         env:
@@ -193,10 +201,22 @@ jobs:
           "$QUIET" checkout bash scripts/checkout-source.sh "$SOURCE_SHA" 1
           "$QUIET" tool-versions node scripts/source-tools.mjs
 
-      - name: 选择 Xcode 26.5
+      - &checkout-platform
+        name: 检出固定的平台来源
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: DearVinking/Astrionyx-Plugins
+          ref: ${{ env.ASTX_PLATFORM_SOURCE_SHA }}
+          token: ${{ secrets.CI_TOKEN }}
+          persist-credentials: false
+          path: platform-src
+
+      - &select-xcode
+        name: 选择 Xcode 26.5
         run: sudo xcode-select -s /Applications/Xcode_26.5.app
 
-      - name: 设置 pnpm
+      - &setup-pnpm
+        name: 设置 pnpm
         uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
         with:
           version: ${{ steps.tools.outputs.pnpm }}
@@ -216,13 +236,15 @@ jobs:
             GITHUB_REF="refs/tags/$RELEASE_TAG" GITHUB_REF_NAME="$RELEASE_TAG" \
             node script/desktop-release.mjs preflight
 
-      - name: 设置 Go
+      - &setup-go
+        name: 设置 Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: ${{ steps.tools.outputs.go }}
           cache: false
 
-      - name: 安装依赖
+      - &install-node
+        name: 安装依赖
         run: |
           "$QUIET" install pnpm install --frozen-lockfile
 
@@ -251,11 +273,9 @@ jobs:
           echo "ASTX_SPARKLE_SIGN_UPDATE=$RUNNER_TEMP/astrionyx-sparkle/bin/sign_update" >> "$GITHUB_ENV"
           SH
 
-      - name: 准备固定证书与临时更新签名材料
+      - name: 准备临时更新签名材料
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
-          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
         run: |
           umask 077
           node --input-type=module <<'NODE'
@@ -265,6 +285,14 @@ jobs:
           fs.writeFileSync(file,process.env.SPARKLE_PRIVATE_KEY,{flag:"wx",mode:0o600});
           fs.appendFileSync(process.env.GITHUB_ENV,`ASTX_SPARKLE_PRIVATE_KEY_FILE=${file}\n`);
           NODE
+
+      - &import-certificate
+        name: 导入固定平台证书
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
+          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
+        run: |
+          umask 077
           printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$ASTX_CERTIFICATE_P12"
           signing_password="$(openssl rand -base64 32)"
           echo "::add-mask::$signing_password"
@@ -274,6 +302,16 @@ jobs:
           security import "$ASTX_CERTIFICATE_P12" -k "$ASTX_SIGNING_KEYCHAIN" -P "$ASTX_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
           security list-keychains -d user -s "$ASTX_SIGNING_KEYCHAIN"
+
+      - &build-platform
+        name: 使用平台证书构建记录来源
+        working-directory: platform-src
+        run: |
+          "$QUIET" platform-rust rustup toolchain install 1.98.1 --profile minimal
+          "$QUIET" platform-record-sources node platform/build.mjs \
+            --output "$RUNNER_TEMP/record-sources" \
+            --identity "$ASTX_SIGN_IDENTITY" --keychain "$ASTX_SIGNING_KEYCHAIN"
+          printf 'ASTX_RECORD_SOURCES_DIR=%s/record-sources\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: 生成 DMG、更新 ZIP 并验签候选
         env:
@@ -319,11 +357,76 @@ jobs:
             node script/desktop-release.mjs publish \
             "apps/desktop/macos/dist/releases/${RELEASE_TAG}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}/release.json"
 
-      - name: 整理工作流结果
+      - &finalize-release
+        name: 整理工作流结果
         if: always()
         uses: ./.github/actions/finalize-release
         env:
           ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+
+  candidate:
+    name: 构建项目签名实机验收包
+    if: github.repository == 'DearVinking/Infra' && github.ref == 'refs/heads/main' && inputs.candidate
+    runs-on: macos-26
+    timeout-minutes: 90
+    environment: astrionyx-release
+    defaults: *release-defaults
+    env:
+      ASTX_SIGN_IDENTITY: ${{ vars.ASTX_SIGN_IDENTITY }}
+      ASTX_PLUGIN_PREVIEW: "true"
+      REPORT_NAME: macos_release
+      REPORT_PATHS: ""
+    steps:
+      - *signing-paths
+      - *checkout-infra
+      - *setup-node
+      - name: 绑定两个私有 main 快照
+        id: source
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          [[ -z "$RELEASE_TAG" && -n "$ASTX_SIGN_IDENTITY" && "$ASTX_SIGN_IDENTITY" != "-" ]]
+          [[ "$(gh api "repos/$SOURCE_REPOSITORY" --jq .private)" == true ]]
+          sha="$(gh api "repos/$SOURCE_REPOSITORY/commits/main" --jq .sha)"
+          platform_sha="$(gh api repos/DearVinking/Astrionyx-Plugins/commits/main --jq .sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$platform_sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'ASTX_PLATFORM_SOURCE_SHA=%s\n' "$platform_sha" >> "$GITHUB_ENV"
+      - *checkout-release-source
+      - *checkout-platform
+      - *select-xcode
+      - *setup-pnpm
+      - *setup-go
+      - *install-node
+      - name: 检查当前提交的插件下载和安装
+        run: |
+          "$QUIET" candidate-go node script/desktop-macos.mjs build --go-only
+          "$QUIET" candidate-tests swift test --package-path apps/desktop/macos --disable-keychain \
+            --disable-netrc --force-resolved-versions --no-parallel --filter 'Plugin|KeychainWorker'
+      - *import-certificate
+      - *build-platform
+      - name: 生成验收 DMG 并只读挂载验签
+        run: '"$QUIET" candidate-dmg node script/desktop-macos.mjs dmg'
+      - name: 将验收包交付到私有源码仓库草稿
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          dist=apps/desktop/macos/dist
+          plist="$dist/Astrionyx.app/Contents/Info.plist"
+          [[ "$(plutil -extract ASTXPluginReleaseTag raw -o - "$plist")" == plugins-preview ]]
+          version="$(plutil -extract CFBundleShortVersionString raw -o - "$plist")"
+          dmg="$dist/Astrionyx-$version-arm64.dmg"
+          digest="$(shasum -a 256 "$dmg" | cut -d ' ' -f 1)"
+          notes="$RUNNER_TEMP/candidate-notes.txt"
+          printf '仅供实机验收 · 插件渠道 plugins-preview\n\n宿主 %s\n平台 %s\nDMG SHA-256 %s\n' \
+            "$SOURCE_SHA" "$ASTX_PLATFORM_SOURCE_SHA" "$digest" > "$notes"
+          "$QUIET" candidate-delivery gh release create "candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --repo "$SOURCE_REPOSITORY" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+            --title "Astrionyx $version 实机验收" --notes-file "$notes" "$dmg"
+      - *finalize-release
 
   finish:
     name: 登记本次应用发布结果

@@ -13,7 +13,7 @@ on:
         type: choice
         options: [verify, official, preview]
       version:
-        description: 发行版本（与 workspace 一致）
+        description: 发行版本（与 WASI guest 一致）
         type: string
       minimum-host-version:
         description: 发行所需最低宿主版本
@@ -59,7 +59,7 @@ jobs:
             -f "target_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --silent
 
   verify:
-    name: macOS Rust 与插件封装检查
+    name: Rust、WASI 模块与插件封装检查
     needs: prepare
     runs-on: macos-15
     timeout-minutes: 30
@@ -92,14 +92,13 @@ jobs:
       - name: 安装固定 Rust 工具链
         run: |
           test "$(uname -m)" = arm64
-          "$QUIET" rust-toolchain rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          "$QUIET" rust-toolchain rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy --target wasm32-wasip1
       - name: 检查源码、安装合同与发行编译
         run: |
           "$QUIET" rust-format cargo fmt --check
           "$QUIET" rust-test cargo test --workspace --locked
           "$QUIET" rust-clippy cargo clippy --workspace --all-targets --locked -- -D warnings
           "$QUIET" release-tests node --test release/*.test.mjs
-          "$QUIET" release-build cargo build --release --workspace --locked --target aarch64-apple-darwin
       - &seal-reports
         name: 加密检查日志
         if: always()
@@ -127,7 +126,6 @@ jobs:
     environment: plugin-${{ inputs.mode }}
     defaults: *source-run
     env:
-      ASTX_SIGN_IDENTITY: ${{ vars.ASTX_SIGN_IDENTITY }}
       SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
       RELEASE_MODE: ${{ inputs.mode }}
       RELEASE_VERSION: ${{ inputs.version }}
@@ -140,40 +138,21 @@ jobs:
       - *checkout-source
       - name: 设置临时签名路径
         run: |
-          printf 'ASTX_SIGNING_KEYCHAIN=%s/astrionyx-signing.keychain-db\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'ASTX_CERTIFICATE_P12=%s/astrionyx-signing.p12\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           printf 'ASTX_PLUGIN_KEY_FILE=%s/astrionyx-plugin-key.pem\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: 检查可信发行入口与凭据
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
-          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
-          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
-          PLUGIN_KEY_PEM: ${{ secrets.ASTX_PLUGIN_KEY_PEM }}
         run: |
-          test "$(uname -m)" = arm64
-          test -n "$CERTIFICATE_BASE64"
-          test -n "$ASTX_CERTIFICATE_PASSWORD"
-          test -n "$PLUGIN_KEY_PEM"
           "$QUIET" release-preflight node release/release.mjs --mode "$RELEASE_MODE" --preflight --publish
       - name: 安装固定 Rust 工具链
-        run: '"$QUIET" rust-toolchain rustup toolchain install 1.98.1 --profile minimal'
+        run: '"$QUIET" rust-toolchain rustup toolchain install 1.98.1 --profile minimal --target wasm32-wasip1'
       - name: 准备临时签名凭据
         env:
-          CERTIFICATE_BASE64: ${{ secrets.ASTX_CERTIFICATE_P12_BASE64 }}
-          ASTX_CERTIFICATE_PASSWORD: ${{ secrets.ASTX_CERTIFICATE_PASSWORD }}
           PLUGIN_KEY_PEM: ${{ secrets.ASTX_PLUGIN_KEY_PEM }}
         run: |
           umask 077
-          printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$ASTX_CERTIFICATE_P12"
+          test -n "$PLUGIN_KEY_PEM"
           printf '%s' "$PLUGIN_KEY_PEM" > "$ASTX_PLUGIN_KEY_FILE"
-          signing_password="$(openssl rand -base64 32)"
-          echo "::add-mask::$signing_password"
-          security create-keychain -p "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$ASTX_SIGNING_KEYCHAIN"
-          security unlock-keychain -p "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
-          security import "$ASTX_CERTIFICATE_P12" -k "$ASTX_SIGNING_KEYCHAIN" -P "$ASTX_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$signing_password" "$ASTX_SIGNING_KEYCHAIN"
-          security list-keychains -d user -s "$ASTX_SIGNING_KEYCHAIN"
       - name: 编译、验签并上传到私有 Release
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
@@ -185,12 +164,7 @@ jobs:
         if: always()
         working-directory: ${{ github.workspace }}
         run: |
-          cleanup_result=0
-          rm -f "$ASTX_CERTIFICATE_P12" "$ASTX_PLUGIN_KEY_FILE" || cleanup_result=$?
-          if [ -f "$ASTX_SIGNING_KEYCHAIN" ]; then
-            security delete-keychain "$ASTX_SIGNING_KEYCHAIN" || cleanup_result=$?
-          fi
-          exit "$cleanup_result"
+          rm -f "$ASTX_PLUGIN_KEY_FILE"
       - *seal-reports
       - *upload-reports
 
