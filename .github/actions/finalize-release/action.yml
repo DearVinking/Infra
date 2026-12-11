@@ -1,0 +1,35 @@
+name: 整理工作流结果
+description: 清理临时签名材料并保存加密发行诊断
+
+runs:
+  using: composite
+  steps:
+    - name: 清理临时签名材料与钥匙串
+      if: always()
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        cleanup_result=0
+        rm -f "$RUNNER_TEMP/astrionyx-sparkle-private-key" "$ASTX_CERTIFICATE_P12" || cleanup_result=$?
+        if [ -f "$ASTX_SIGNING_KEYCHAIN" ]; then
+          security delete-keychain "$ASTX_SIGNING_KEYCHAIN" || cleanup_result=$?
+        fi
+        exit "$cleanup_result"
+
+    - name: 整理质量报告与发行诊断
+      if: always()
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CI_JOB_RESULT: ${{ job.status }}
+      run: |
+        "$QUIET" prepare-reports bash scripts/ci-reports.sh "$REPORT_NAME"
+
+    - name: 保存发行诊断
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: macos-release-quality-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/ci-reports/macos_release.enc
+        if-no-files-found: error
+        retention-days: 7
