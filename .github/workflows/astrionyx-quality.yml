@@ -1,0 +1,50 @@
+name: Astrionyx 日常应用检查
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 源码提交 SHA
+        required: true
+        type: string
+      lane:
+        description: 来源事件或 PR 编号
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astrionyx-quality-${{ inputs.lane }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.repository == 'DearVinking/Infra' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/astrionyx-checks.yml
+    with:
+      sha: ${{ inputs.sha }}
+      release: false
+    secrets: inherit
+
+  cleanup:
+    name: 清理成功运行的检查产物
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24.x"
+          package-manager-cache: false
+      - name: 清空本轮产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/cleanup-run-artifacts.mjs

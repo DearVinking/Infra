@@ -207,6 +207,14 @@ async function main(command) {
   } else if (command === "gate") {
     status(process.env.SOURCE_SHA, "pending", process.env.CI_CONTEXT);
     assertCIResults(JSON.parse(process.env.CHECK_RESULTS ?? ""));
+    // 仅检查该提交的 main 推送，纯桌面变更会被 Web 路径过滤。
+    const { workflow_runs } = api(
+      `repos/${sourceRepository}/actions/workflows/quality.yml/runs?branch=main&event=push&head_sha=${process.env.SOURCE_SHA}&per_page=1`,
+    );
+    if (workflow_runs.some((run) => run.conclusion !== "success")) {
+      console.error("源码仓库的 Web 检查尚未通过。");
+      process.exitCode = 1;
+    }
   } else {
     throw new Error("Invalid command.");
   }

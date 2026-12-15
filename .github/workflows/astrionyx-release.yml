@@ -114,6 +114,7 @@ jobs:
     uses: ./.github/workflows/astrionyx-checks.yml
     with:
       sha: ${{ needs.prepare.outputs.sha }}
+      release: true
     secrets: inherit
 
   ci:

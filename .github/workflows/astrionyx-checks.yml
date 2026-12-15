@@ -6,6 +6,9 @@ on:
       sha:
         required: true
         type: string
+      release:
+        required: true
+        type: boolean
     outputs:
       sha:
         value: ${{ jobs.prepare.outputs.sha }}
@@ -18,7 +21,7 @@ permissions:
 env:
   NODE_VERSION: "24.x"
   SOURCE_REPOSITORY: DearVinking/Astrionyx
-  CI_CONTEXT: ci/infra
+  CI_CONTEXT: ${{ inputs.release && 'ci/infra' || 'ci/infra-quality' }}
   QUIET: ${{ github.workspace }}/scripts/quiet.sh
 
 jobs:
@@ -53,6 +56,7 @@ jobs:
           SOURCE_REF: ${{ inputs.sha }}
         run: node scripts/source-ci.mjs start
       - name: 固定平台记录来源源码
+        if: inputs.release
         id: platform
         env:
           GH_TOKEN: ${{ secrets.CI_TOKEN }}
@@ -77,6 +81,7 @@ jobs:
 
   web_tests:
     name: Web quality and coverage
+    if: inputs.release
     needs: prepare
     # 不依赖 macOS 工具链，放到 ubuntu 以免占用 macos-26 的 runner 配额。
     runs-on: ubuntu-latest
@@ -130,6 +135,12 @@ jobs:
         run: |
           "$QUIET" web-coverage pnpm test:coverage --test-concurrency=2 --test-reporter=spec
 
+      - name: 验证 Web 生产构建
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://localhost:8523
+          NEXT_PUBLIC_DEPLOY_PLATFORM: GitHub Actions
+        run: '"$QUIET" web-build pnpm --filter @astrionyx/web build'
+
       - &seal-reports
         name: 整理报告与诊断
         if: always()
@@ -151,8 +162,32 @@ jobs:
           overwrite: true
           retention-days: 7
 
+  daily_core:
+    name: 桌面 Go 与共享统计测试
+    if: ${{ !inputs.release }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: astrionyx
+    defaults: *source-run
+    env:
+      REPORT_NAME: daily_core
+      REPORT_PATHS: ""
+    steps:
+      - *checkout-infra
+      - *checkout-source
+      - *setup-node
+      - *setup-go
+      - name: 检查统计规则和桌面核心
+        run: |
+          "$QUIET" analytics go -C packages/gacha-core test -count=1 ./analytics/...
+          "$QUIET" desktop-core go -C apps/desktop/core test -count=1 ./...
+      - *seal-reports
+      - *upload-reports
+
   go_tests:
     name: Desktop Go test coverage (${{ matrix.group }})
+    if: inputs.release
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -220,21 +255,31 @@ jobs:
           "$QUIET" runner-tests cargo test --locked
           "$QUIET" runner-clippy cargo clippy --all-targets --locked -- -D warnings
       - name: 检查桌面 Go 代码和依赖漏洞
+        if: inputs.release
         env:
           AST_GO_QUALITY_SCOPE: desktop
         run: '"$QUIET" lint-go pnpm lint:go'
       - name: 构建并校验 macOS 宿主
+        if: inputs.release
         run: |
           "$QUIET" desktop-check pnpm desktop:macos check
+      - name: 检查展示资源和原生测试
+        if: ${{ !inputs.release }}
+        run: |
+          "$QUIET" presentation node script/desktop-presentation.mjs --check
+          "$QUIET" swift-tests pnpm test:macos
       - name: 检查 Swift 格式与规则
+        if: inputs.release
         run: |
           "$QUIET" swift-lint pnpm lint:macos
       - name: 生成 macOS 覆盖率
+        if: inputs.release
         env:
           AST_TEST_RELEASE_TIMEOUT: "true"
         run: |
           "$QUIET" swift-coverage pnpm test:macos:coverage
       - name: 检查未使用的 Swift 声明
+        if: inputs.release
         run: |
           "$QUIET" swift-unused node script/macos-quality.mjs unused --skip-build
       - *seal-reports
@@ -242,6 +287,7 @@ jobs:
 
   desktop_macos_go:
     name: macOS Go race
+    if: inputs.release
     needs: [prepare, desktop_macos]
     # Go race 不依赖 Xcode 26.5，使用 macos-15 避开 macos-26 的容量挤兑。
     runs-on: macos-15
@@ -268,7 +314,7 @@ jobs:
 
   desktop_macos_sanitizer:
     name: macOS sanitizer
-    # 与 desktop_macos 错开，使 macos-26 同时只有 2 个 job 申请 runner。
+    # 发布时分两组串行执行，避免同时申请第三台 macOS 运行器。
     needs: [prepare, web_tests]
     runs-on: macos-26
     timeout-minutes: 120
@@ -319,7 +365,7 @@ jobs:
 
   record_sources:
     name: macOS reviewed record sources
-    needs: [prepare, desktop_macos]
+    needs: [prepare, desktop_macos, desktop_macos_integration]
     runs-on: macos-26
     timeout-minutes: 45
     environment: astrionyx
@@ -366,11 +412,30 @@ jobs:
       - *seal-reports
       - *upload-reports
 
+  daily_result:
+    name: 回写日常应用检查结果
+    if: ${{ always() && !inputs.release && needs.prepare.outputs.sha != '' }}
+    needs: [prepare, daily_core, desktop_macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: astrionyx
+    steps:
+      - *checkout-infra
+      - *setup-node
+      - name: 汇总日常检查
+        env:
+          GH_TOKEN: ${{ secrets.CI_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          CI_RESULT: ${{ needs.prepare.result == 'success' && needs.daily_core.result == 'success' && needs.desktop_macos.result == 'success' && 'success' || 'failure' }}
+        run: |
+          node scripts/source-ci.mjs finish
+          [[ "$CI_RESULT" == success ]]
+
   ci:
     name: 汇总应用 CI
     outputs:
       sha: ${{ needs.prepare.outputs.sha }}
-    if: ${{ always() && needs.prepare.outputs.sha != '' }}
+    if: ${{ always() && inputs.release && needs.prepare.outputs.sha != '' }}
     needs:
       [
         prepare,
