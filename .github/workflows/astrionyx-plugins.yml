@@ -23,8 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: astrionyx-plugins-${{ inputs.mode == 'verify' && inputs.sha || 'release' }}
-  cancel-in-progress: ${{ inputs.mode == 'verify' }}
+  group: astrionyx-plugins-${{ inputs.mode == 'verify' && 'verify' || 'release' }}
+  queue: max
 
 env:
   SOURCE_REPOSITORY: DearVinking/Astrionyx-Plugins

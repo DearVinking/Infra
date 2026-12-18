@@ -25,8 +25,12 @@ env:
   QUIET: ${{ github.workspace }}/scripts/quiet.sh
 
 jobs:
+  # 日常与发布共用两条队列。Web、Go（含 macOS Race）和汇总共用一条，原生检查用另一条。
   prepare:
     name: 登记检查源码
+    concurrency: &core-queue
+      group: astrionyx-checks-core
+      queue: max
     if: github.repository == 'DearVinking/Infra' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -81,6 +85,7 @@ jobs:
 
   web_tests:
     name: Web quality and coverage
+    concurrency: *core-queue
     if: inputs.release
     needs: prepare
     # 不依赖 macOS 工具链，放到 ubuntu 以免占用 macos-26 的 runner 配额。
@@ -164,6 +169,7 @@ jobs:
 
   daily_core:
     name: 桌面 Go 与共享统计测试
+    concurrency: *core-queue
     if: ${{ !inputs.release }}
     needs: prepare
     runs-on: ubuntu-latest
@@ -187,14 +193,16 @@ jobs:
 
   go_tests:
     name: Desktop Go test coverage (${{ matrix.group }})
+    concurrency: *core-queue
     if: inputs.release
-    needs: prepare
+    needs: [prepare, web_tests]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: astrionyx
     defaults: *source-run
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         group: [large_import, remaining]
     env:
@@ -225,6 +233,9 @@ jobs:
 
   desktop_macos:
     name: macOS desktop quality
+    concurrency: &native-queue
+      group: astrionyx-checks-native
+      queue: max
     needs: prepare
     runs-on: macos-26
     timeout-minutes: 90
@@ -287,8 +298,9 @@ jobs:
 
   desktop_macos_go:
     name: macOS Go race
+    concurrency: *core-queue
     if: inputs.release
-    needs: [prepare, desktop_macos]
+    needs: [prepare, desktop_macos, go_tests]
     # Go race 不依赖 Xcode 26.5，使用 macos-15 避开 macos-26 的容量挤兑。
     runs-on: macos-15
     timeout-minutes: 180
@@ -314,8 +326,8 @@ jobs:
 
   desktop_macos_sanitizer:
     name: macOS sanitizer
-    # 发布时分两组串行执行，避免同时申请第三台 macOS 运行器。
-    needs: [prepare, web_tests]
+    concurrency: *native-queue
+    needs: [prepare, web_tests, desktop_macos]
     runs-on: macos-26
     timeout-minutes: 120
     environment: astrionyx
@@ -340,6 +352,7 @@ jobs:
 
   desktop_macos_integration:
     name: macOS real API integration
+    concurrency: *native-queue
     needs: [prepare, desktop_macos_sanitizer]
     runs-on: macos-26
     timeout-minutes: 90
@@ -365,7 +378,8 @@ jobs:
 
   record_sources:
     name: macOS reviewed record sources
-    needs: [prepare, desktop_macos, desktop_macos_integration]
+    concurrency: *native-queue
+    needs: [prepare, desktop_macos_integration]
     runs-on: macos-26
     timeout-minutes: 45
     environment: astrionyx
@@ -414,6 +428,7 @@ jobs:
 
   daily_result:
     name: 回写日常应用检查结果
+    concurrency: *core-queue
     if: ${{ always() && !inputs.release && needs.prepare.outputs.sha != '' }}
     needs: [prepare, daily_core, desktop_macos]
     runs-on: ubuntu-latest
@@ -433,6 +448,7 @@ jobs:
 
   ci:
     name: 汇总应用 CI
+    concurrency: *core-queue
     outputs:
       sha: ${{ needs.prepare.outputs.sha }}
     if: ${{ always() && inputs.release && needs.prepare.outputs.sha != '' }}

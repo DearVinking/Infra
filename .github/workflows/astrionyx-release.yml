@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: astrionyx-desktop-${{ inputs.candidate && 'candidate' || 'stable-release' }}
+  group: astrionyx-desktop-release
   queue: max
   cancel-in-progress: false
 
