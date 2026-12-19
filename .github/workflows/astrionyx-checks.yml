@@ -274,21 +274,17 @@ jobs:
         if: inputs.release
         run: |
           "$QUIET" desktop-check pnpm desktop:macos check
-      - name: 检查展示资源和原生测试
+      - name: 检查展示资源
         if: ${{ !inputs.release }}
         run: |
           "$QUIET" presentation node script/desktop-presentation.mjs --check
-          "$QUIET" swift-tests pnpm test:macos
       - name: 检查 Swift 格式与规则
         if: inputs.release
         run: |
           "$QUIET" swift-lint pnpm lint:macos
-      - name: 生成 macOS 覆盖率
-        if: inputs.release
-        env:
-          AST_TEST_RELEASE_TIMEOUT: "true"
+      - name: 运行 macOS 原生测试
         run: |
-          "$QUIET" swift-coverage pnpm test:macos:coverage
+          "$QUIET" swift-tests pnpm test:macos
       - name: 检查未使用的 Swift 声明
         if: inputs.release
         run: |
